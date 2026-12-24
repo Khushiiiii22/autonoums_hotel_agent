@@ -70,14 +70,14 @@ def make_mock_client(
 
     if post_fn is None:
         client.assign_room.side_effect = lambda b, r: ha.PostResult(ha.PostOutcome.SUCCEEDED, 200, {"ok": True})
-        client.schedule_cleaning.side_effect = lambda r, reason="checkout": ha.PostResult(ha.PostOutcome.SUCCEEDED, 200, {"ok": True})
-        client.dispatch_repair.side_effect = lambda r, i, d="": ha.PostResult(ha.PostOutcome.SUCCEEDED, 200, {"ok": True})
-        client.reply_message.side_effect = lambda m, b, t, e: ha.PostResult(ha.PostOutcome.SUCCEEDED, 200, {"ok": True})
+        client.schedule_cleaning.side_effect = lambda r: ha.PostResult(ha.PostOutcome.SUCCEEDED, 200, {"ok": True})
+        client.dispatch_repair.side_effect = lambda r: ha.PostResult(ha.PostOutcome.SUCCEEDED, 200, {"ok": True})
+        client.reply_message.side_effect = lambda m, t, tp, e: ha.PostResult(ha.PostOutcome.SUCCEEDED, 200, {"ok": True})
     else:
         client.assign_room.side_effect = lambda b, r: post_fn("assign_room", b, r)
-        client.schedule_cleaning.side_effect = lambda r, reason="checkout": post_fn("clean_room", r)
-        client.dispatch_repair.side_effect = lambda r, i, d="": post_fn("dispatch_repair", r, i)
-        client.reply_message.side_effect = lambda m, b, t, e: post_fn("reply_message", m, b, t, e)
+        client.schedule_cleaning.side_effect = lambda r: post_fn("clean_room", r)
+        client.dispatch_repair.side_effect = lambda r: post_fn("dispatch_repair", r)
+        client.reply_message.side_effect = lambda m, t, tp, e: post_fn("reply_message", m, t, tp, e)
 
     return client
 
@@ -474,14 +474,14 @@ def test_secret_redaction_filter_strips_key_and_bearer():
 # ---------------------------------------------------------------------------
 
 def test_notice_action_only_runs_when_explicit_and_supported():
-    unclear = ha.Notice(notice_id="N1", title="Check lobby", body="Please review VIP guest", deadline=dt(15, 0), action_payload={"type": "assign_room", "booking_id": "B1", "room_id": "101"})
+    unclear = ha.Notice(notice_id="N1", title="Check lobby", body="Please review VIP guest", deadline=dt(15, 0), action_payload={"type": "assign_room", "booking_id": "B1", "room": 101})
     assert ha.evaluate_notice_action(unclear) is None  # auto_execute not explicitly set
 
     unsupported = ha.Notice(notice_id="N2", title="Call taxi", body="Book taxi", action_payload={"type": "book_taxi", "auto_execute": True})
     assert ha.evaluate_notice_action(unsupported) is None
 
-    explicit = ha.Notice(notice_id="N3", title="Clean room", body="VIP arriving", action_payload={"type": "clean_room", "room_id": "101", "auto_execute": True})
-    assert ha.evaluate_notice_action(explicit) == {"type": "clean_room", "room_id": "101", "reason": "notice"}
+    explicit = ha.Notice(notice_id="N3", title="Clean room", body="VIP arriving", action_payload={"type": "clean_room", "room": 101, "auto_execute": True})
+    assert ha.evaluate_notice_action(explicit) == {"type": "clean_room", "room_id": "101"}
 
 
 def test_manual_approval_and_day_end_stop():
@@ -503,3 +503,445 @@ def test_manual_approval_and_day_end_stop():
     agent.poll_once()  # Processes approve + stops on day status=ended
     assert client.assign_room.call_count == 1
     assert agent.stop_requested is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Exact API Routes, Payloads, Initial after=0 & Coupled Fixes
+# ---------------------------------------------------------------------------
+
+def test_exact_post_routes_and_payload_schemas():
+    session = MagicMock()
+    session.post.return_value = make_fake_response(200, {"ok": True})
+    limiter = ha.RateLimiter(max_per_second=4.0, sleep_fn=lambda _: None, clock_fn=lambda: 0.0)
+    client = ha.HotelAPIClient(api_key="test-key", session=session, rate_limiter=limiter)
+    base = "https://ai-interview.azzurrohotels.com/api/hotel/v1"
+
+    assert client.assign_room("BK-42", "304").outcome == ha.PostOutcome.SUCCEEDED
+    assert client.schedule_cleaning("304").outcome == ha.PostOutcome.SUCCEEDED
+    assert client.dispatch_repair(304).outcome == ha.PostOutcome.SUCCEEDED
+    assert client.reply_message("MSG-7", "We received your note.", ["question"], False).outcome == ha.PostOutcome.SUCCEEDED
+
+    calls = session.post.call_args_list
+    assert len(calls) == 4
+
+    assert calls[0].args[0] == f"{base}/assign"
+    assert calls[0].kwargs["json"] == {"booking_id": "BK-42", "room": 304}
+    assert type(calls[0].kwargs["json"]["room"]) is int
+
+    assert calls[1].args[0] == f"{base}/clean"
+    assert calls[1].kwargs["json"] == {"room": 304}
+    assert type(calls[1].kwargs["json"]["room"]) is int
+
+    assert calls[2].args[0] == f"{base}/repair"
+    assert calls[2].kwargs["json"] == {"room": 304}
+    assert type(calls[2].kwargs["json"]["room"]) is int
+
+    assert calls[3].args[0] == f"{base}/reply"
+    assert calls[3].kwargs["json"] == {
+        "message_id": "MSG-7",
+        "text": "We received your note.",
+        "topics": ["question"],
+        "escalate": False,
+    }
+    assert "body" not in calls[3].kwargs["json"]
+
+
+def test_initial_events_poll_sends_after_zero_and_handles_zero_cursor():
+    session = MagicMock()
+    session.get.side_effect = [
+        make_fake_response(200, {"events": [], "next_cursor": 0, "has_more": False}),
+    ]
+    limiter = ha.RateLimiter(max_per_second=4.0, sleep_fn=lambda _: None, clock_fn=lambda: 0.0)
+    client = ha.HotelAPIClient(api_key="test-key", session=session, rate_limiter=limiter)
+
+    events, cursor = client.fetch_events_paginated()
+    assert events == []
+    assert cursor == "0"
+    assert session.get.call_args.args[0] == "https://ai-interview.azzurrohotels.com/api/hotel/v1/events"
+    assert session.get.call_args.kwargs["params"] == {"after": "0"}
+
+    state = ha.HotelState()
+    assert state.event_cursor == "0"
+
+
+def test_reconcile_ambiguous_assign_matches_int_room_and_str_room_id():
+    agent = ha.HotelAgent(client=make_mock_client(), sleep_fn=lambda _: None)
+    key = "assign:B1:304"
+    agent.ledger.mark_pending(key, "assign_room", "B1", {"booking_id": "B1", "room": 304}, dt(14, 0))
+    agent.ledger.record_result(key, ha.PostResult(ha.PostOutcome.AMBIGUOUS, error="ReadTimeout"))
+    agent.state.bookings["B1"] = ha.Booking("B1", status="arriving", room_type="double", room_id="304")
+
+    agent.reconcile_ambiguous_actions()
+    assert agent.ledger.records[key].status == "succeeded"
+
+
+def test_notice_action_records_in_ledger_without_keyerror():
+    client = make_mock_client(
+        status_seq=[{"hotel_time": "2026-06-01T14:00:00Z", "status": "running"}],
+        rooms_seq=[[{"room": 304, "room_type": "double", "floor": 3, "status": "vacant", "clean_status": "dirty"}]],
+        events_seq=[
+            (
+                [{
+                    "id": "e-notice",
+                    "type": "notice",
+                    "notice_id": "N10",
+                    "title": "Clean VIP room",
+                    "body": "Prepare room 304",
+                    "deadline": "2026-06-01T15:00:00Z",
+                    "action": {"type": "clean_room", "room": 304, "auto_execute": True},
+                }],
+                "e-notice",
+            )
+        ],
+    )
+    agent = ha.HotelAgent(client=client, sleep_fn=lambda _: None)
+    agent.poll_once()
+
+    assert client.schedule_cleaning.call_count >= 1
+    assert agent.state.notices["N10"].action_executed is True
+    assert agent.ledger.records["notice:N10:clean_room"].status == "succeeded"
+
+
+def test_cancelled_booking_aborted_right_before_assign_post():
+    client = make_mock_client()
+    agent = ha.HotelAgent(client=client, sleep_fn=lambda _: None)
+    room = ha.Room("304", room_type="double", floor=3, clean_status="clean")
+    booking = ha.Booking("B_cancel", status="cancelled", cancelled=True, room_type="double")
+
+    agent._do_assign_room("assign:B_cancel:304", booking, room, "test")
+    assert client.assign_room.call_count == 0
+
+
+def test_room_and_booking_parsers_accept_room_field():
+    state = ha.HotelState()
+    state.apply_rooms_snapshot([
+        {"room": 304, "room_type": "double", "floor": 3, "step_free": False, "status": "vacant", "clean_status": "clean"}
+    ])
+    state.apply_bookings_report([
+        {"booking_id": "B9", "status": "checked_in", "room_type": "double", "room": 304}
+    ])
+    assert "304" in state.rooms
+    assert state.bookings["B9"].room_id == "304"
+    assert state.is_room_occupied("304") is True
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression Tests for Issues 1–9
+# ---------------------------------------------------------------------------
+
+def test_arriving_guest_deadline_prioritization_and_walk_away():
+    state = ha.HotelState()
+    state.hotel_time = dt(14, 25)
+    state.rooms = {
+        "201": ha.Room("201", room_type="double", floor=2, clean_status="clean"),
+    }
+    state.bookings = {
+        # Arrived at 14:00 -> deadline 14:30 (only 5 hotel min left -> URGENT!)
+        "B_urgent": ha.Booking(
+            "B_urgent", status="arriving", room_type="single", arrival_time=dt(14, 0),
+            wait_deadline=dt(14, 30), needs_room=True,
+        ),
+        # Arrived at 14:24 -> deadline 14:54 (plenty of time, even though larger room!)
+        "B_fresh_double": ha.Booking(
+            "B_fresh_double", status="arriving", room_type="double", arrival_time=dt(14, 24),
+            wait_deadline=dt(14, 54), needs_room=True,
+        ),
+    }
+    assignments = ha.plan_room_assignments(state, ha.ActionLedger())
+    assert len(assignments) == 1
+    assert assignments[0][0].booking_id == "B_urgent"
+    assert assignments[0][1].room_id == "201"
+
+    # Past 30 hotel min -> marked walked_away and never assigned
+    state.hotel_time = dt(14, 31)
+    state.reconcile_arrivals()
+    assert state.bookings["B_urgent"].walked_away is True
+    assert state.bookings["B_urgent"].needs_room is False
+    assignments_after = ha.plan_room_assignments(state, ha.ActionLedger())
+    assert [b.booking_id for b, _, _ in assignments_after] == ["B_fresh_double"]
+
+
+def test_stale_rooms_snapshot_cannot_overwrite_event_driven_states():
+    state = ha.HotelState()
+    state.apply_status({"hotel_time": "2026-06-01T10:00:00Z", "status": "running"})
+    state.apply_rooms_snapshot([
+        {"room": 101, "room_type": "single", "floor": 1, "status": "occupied", "clean_status": "clean", "booking_id": "B1"},
+        {"room": 102, "room_type": "single", "floor": 1, "status": "vacant", "clean_status": "clean"},
+        {"room": 103, "room_type": "double", "floor": 1, "status": "vacant", "clean_status": "clean"},
+        {"room": 104, "room_type": "double", "floor": 1, "status": "vacant", "clean_status": "clean"},
+    ])
+    state.apply_event({"id": "e1", "type": "guest_checkout", "hotel_time": "2026-06-01T10:05:00Z", "booking_id": "B1", "room": 101})
+    state.apply_event({"id": "e2", "type": "cleaning_started", "hotel_time": "2026-06-01T10:06:00Z", "room": 102})
+    state.apply_event({"id": "e3", "type": "room_out_of_service", "hotel_time": "2026-06-01T10:07:00Z", "room": 103})
+    state.apply_event({"id": "e4", "type": "checkin", "hotel_time": "2026-06-01T10:08:00Z", "booking_id": "B4", "room": 104})
+
+    # Stale snapshot (older timestamp) tries to reset all 4 rooms to vacant/clean
+    state.apply_rooms_snapshot({
+        "generated_at": "2026-06-01T10:00:00Z",
+        "rooms": [
+            {"room": 101, "room_type": "single", "floor": 1, "status": "vacant", "clean_status": "clean"},
+            {"room": 102, "room_type": "single", "floor": 1, "status": "vacant", "clean_status": "clean"},
+            {"room": 103, "room_type": "double", "floor": 1, "status": "vacant", "clean_status": "clean"},
+            {"room": 104, "room_type": "double", "floor": 1, "status": "vacant", "clean_status": "clean"},
+        ],
+    })
+    assert state.rooms["101"].clean_status == "dirty"
+    assert state.rooms["102"].clean_status == "cleaning"
+    assert "102" in state.active_cleanings
+    assert state.rooms["103"].out_of_service is True
+    assert state.rooms["103"].status == "out_of_service"
+    assert state.rooms["104"].status == "occupied"
+
+    # Strictly newer snapshot confirming clean DOES update room 102
+    state.apply_rooms_snapshot({
+        "generated_at": "2026-06-01T10:40:00Z",
+        "rooms": [{"room": 102, "room_type": "single", "floor": 1, "status": "vacant", "clean_status": "clean"}],
+    })
+    assert state.rooms["102"].clean_status == "clean"
+    assert "102" not in state.active_cleanings
+
+
+def test_discover_repairs_from_rooms_snapshot_and_room_only_completion():
+    state = ha.HotelState()
+    state.apply_status({"hotel_time": "2026-06-01T10:00:00Z", "status": "running"})
+    snap = {
+        "generated_at": "2026-06-01T10:00:00Z",
+        "rooms": [
+            {"room": 304, "room_type": "double", "floor": 3, "status": "maintenance", "repair_reason": "Broken shower"},
+        ],
+    }
+    state.apply_rooms_snapshot(snap)
+    state.apply_rooms_snapshot(snap)  # Must NOT duplicate!
+    assert len(state.repairs) == 1
+    issue = next(iter(state.repairs.values()))
+    assert issue.room_id == "304"
+    assert issue.status == "open"
+
+    # Dispatch marks repair active
+    issue.status = "in_progress"
+    state.active_repairs[issue.issue_id] = ha.ActiveJob(
+        job_id=issue.issue_id, room_id="304", job_type="repair",
+        started_at=dt(10, 5), expected_duration_min=45.0, awaiting_completion_event=True,
+    )
+
+    # Completion event with ONLY room number (no issue_id) releases repair capacity & clears OOS
+    state.apply_event({"id": "e-rep", "type": "room_repaired", "room": 304, "hotel_time": "2026-06-01T10:50:00Z"})
+    assert state.active_repairs == {}
+    assert issue.status == "completed"
+    assert state.rooms["304"].out_of_service is False
+    assert state.rooms["304"].status == "vacant"
+
+
+def test_cleaning_start_by_210_vs_complete_240_and_stable_key():
+    state = ha.HotelState()
+    state.hotel_time = dt(13, 40)
+    state.rooms = {
+        "201": ha.Room("201", status="vacant", clean_status="dirty", checkout_time=dt(10, 0)),
+    }
+    state._begin_dirty_episode(state.rooms["201"], checkout_time=dt(10, 0), force_new=True)
+    ledger = ha.ActionLedger()
+    plan = ha.plan_cleanings(state, ledger)
+    assert len(plan) == 1
+    rm, complete_by, reason = plan[0]
+    assert complete_by == dt(14, 0)  # 240 min after 10:00
+    assert "start_by=2026-06-01 13:30" in reason  # 210 min after 10:00
+    assert "complete_by=2026-06-01 14:00" in reason
+    assert "OVERDUE_START" in reason
+
+    # Missing initial timestamps still produce a stable episode key across polls
+    state2 = ha.HotelState()
+    state2.hotel_time = None
+    state2.apply_rooms_snapshot([{"room": 305, "status": "vacant", "clean_status": "dirty"}])
+    ep1 = state2.rooms["305"].dirty_episode_id
+    assert ep1 is not None
+    state2.hotel_time = dt(11, 0)
+    state2.apply_rooms_snapshot([{"room": 305, "status": "vacant", "clean_status": "dirty"}])
+    assert state2.rooms["305"].dirty_episode_id == ep1
+
+    key = ha._cleaning_action_key("305", None, episode_id=ep1)
+    ledger2 = ha.ActionLedger()
+    ledger2.mark_pending(key, "clean_room", "305", {"room": 305}, dt(11, 0))
+    ledger2.record_result(key, ha.PostResult(ha.PostOutcome.SUCCEEDED, 200))
+    assert ha.plan_cleanings(state2, ledger2) == []
+
+
+@pytest.mark.parametrize(
+    "text,must_include,must_exclude,expected_escalate",
+    [
+        ("There is a gas leak near the stove!", ["safety"], [], True),
+        ("Strong smell of gas on floor 2", ["safety"], [], True),
+        ("I'm not asking for a refund, just fix the broken AC.", ["room_problem"], ["refund"], False),
+        ("Where is the hair dryer?", ["question"], ["room_problem"], False),
+        ("I am a light sleeper, could I get an extra towel?", ["question"], ["room_problem"], False),
+        ("Do you have a power adapter?", ["question"], ["room_problem"], False),
+        ("The room smells great, thank you!", [], ["room_problem"], False),
+        ("We are landing at 23:15 tonight.", ["late_arrival"], ["early_checkin"], False),
+        ("Will check in at midnight.", ["late_arrival"], ["early_checkin"], False),
+        ("Arriving at 9:30 am, can we check in?", ["early_checkin"], ["late_arrival"], False),
+    ],
+)
+def test_refined_message_classification(text, must_include, must_exclude, expected_escalate):
+    topics = ha.classify_message_topics(text)
+    for t in must_include:
+        assert t in topics, f"Expected {t} in {topics} for {text!r}"
+    for t in must_exclude:
+        assert t not in topics, f"Did not expect {t} in {topics} for {text!r}"
+    assert ha.should_escalate_message(topics) is expected_escalate
+
+
+def test_room_comment_negations_do_not_upgrade_to_family():
+    for comment in (
+        "No kids, quiet room please",
+        "Travelling solo without extra bed",
+        "Do not need a family room, adults only",
+        "No need for a double room",
+    ):
+        b = ha.Booking("B_solo", room_type="single", party_size=1, comments=comment)
+        req = ha.parse_booking_requirements(b)
+        assert req.min_size == "single", f"Unexpected upgrade for {comment!r}: {req}"
+
+    b_pos = ha.Booking("B_fam", room_type="single", party_size=2, comments="Travelling with kids and need a crib")
+    assert ha.parse_booking_requirements(b_pos).min_size == "family"
+
+
+def test_notice_actions_update_internal_hotel_state_and_block_refund_promises():
+    client = make_mock_client(
+        status_seq=[{"hotel_time": "2026-06-01T14:00:00Z", "status": "running"}],
+        rooms_seq=[
+            [
+                {"room": 301, "room_type": "double", "floor": 3, "status": "vacant", "clean_status": "clean"},
+                {"room": 302, "room_type": "double", "floor": 3, "status": "vacant", "clean_status": "dirty"},
+                {"room": 303, "room_type": "double", "floor": 3, "status": "vacant", "clean_status": "clean"},
+            ]
+        ],
+        bookings_seq=[[{"booking_id": "B_vip", "status": "arriving", "room_type": "double"}]],
+        events_seq=[
+            (
+                [
+                    {"id": "ev-m", "type": "guest_message", "message_id": "M_vip", "text": "Refund please?", "hotel_time": "2026-06-01T14:00:00Z"},
+                    {"id": "ev-n1", "type": "notice", "notice_id": "N_assign", "title": "VIP", "body": "Assign", "action": {"type": "assign_room", "booking_id": "B_vip", "room": 301, "auto_execute": True}},
+                    {"id": "ev-n2", "type": "notice", "notice_id": "N_clean", "title": "Clean", "body": "Clean", "action": {"type": "clean_room", "room": 302, "auto_execute": True}},
+                    {"id": "ev-n3", "type": "notice", "notice_id": "N_rep", "title": "Repair", "body": "Repair", "action": {"type": "dispatch_repair", "room": 303, "issue_id": "I_303", "auto_execute": True}},
+                    {"id": "ev-n4", "type": "notice", "notice_id": "N_bad_reply", "title": "Bad", "body": "Bad", "action": {"type": "reply_message", "message_id": "M_vip", "text": "We will refund your stay immediately.", "auto_execute": True}},
+                ],
+                "ev-n4",
+            )
+        ],
+    )
+    agent = ha.HotelAgent(client=client, sleep_fn=lambda _: None)
+    agent.poll_once()
+
+    assert agent.state.bookings["B_vip"].room_id == "301"
+    assert agent.state.rooms["301"].occupied_by == "B_vip"
+    assert agent.state.rooms["302"].clean_status == "cleaning"
+    assert "302" in agent.state.active_cleanings
+    assert agent.state.repairs["I_303"].status == "in_progress"
+    assert "I_303" in agent.state.active_repairs
+    # Notice reply promising refund must NOT have been executed
+    assert agent.state.notices["N_bad_reply"].action_executed is False
+
+
+def test_pending_ledger_persisted_immediately_before_post(tmp_path):
+    import json
+
+    state_file = tmp_path / "agent_state.json"
+    observed = {}
+
+    def post_fn(action, *args):
+        if action == "assign_room":
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            observed["status_during_post"] = saved["ledger"]["assign:B1:304"]["status"]
+        return ha.PostResult(ha.PostOutcome.AMBIGUOUS, error="SimulatedDrop")
+
+    client = make_mock_client(post_fn=post_fn)
+    agent = ha.HotelAgent(client=client, state_file=state_file, sleep_fn=lambda _: None)
+    agent.state.hotel_time = dt(14, 0)
+    booking = ha.Booking("B1", status="arriving", room_type="double", needs_room=True)
+    room = ha.Room("304", room_type="double", floor=3, clean_status="clean")
+    agent.state.bookings["B1"] = booking
+    agent.state.rooms["304"] = room
+
+    agent._do_assign_room("assign:B1:304", booking, room, "test")
+    assert observed["status_during_post"] == "pending"
+    saved_after = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved_after["ledger"]["assign:B1:304"]["status"] == "ambiguous"
+
+
+def test_no_fixed_2026_01_01_fallback_when_hotel_time_missing():
+    assert ha.parse_hotel_time("14:30", anchor=None) is None
+
+    client = make_mock_client()
+    agent = ha.HotelAgent(client=client, sleep_fn=lambda _: None)
+    agent.state.hotel_time = None
+    room = ha.Room("304", room_type="double", floor=3, clean_status="dirty")
+    agent.state.rooms["304"] = room
+
+    agent._do_clean_room("clean:304:ep1", room, None, "test")
+    assert agent.state.active_cleanings["304"].started_at is None
+
+    # When hotel_time arrives later, job is anchored rather than prematurely released!
+    agent.state.hotel_time = dt(15, 0)
+    agent.state.reconcile_jobs()
+    assert "304" in agent.state.active_cleanings
+    assert agent.state.active_cleanings["304"].started_at == dt(15, 0)
+
+
+def test_operator_commands_with_confirmation_and_safety_checks():
+    client = make_mock_client()
+    agent = ha.HotelAgent(client=client, sleep_fn=lambda _: None)
+    agent.state.hotel_time = dt(14, 0)
+    agent.state.rooms = {
+        "304": ha.Room("304", room_type="double", floor=3, status="vacant", clean_status="clean"),
+        "305": ha.Room("305", room_type="single", floor=3, status="occupied", clean_status="dirty"),
+        "306": ha.Room("306", room_type="single", floor=3, status="vacant", clean_status="dirty"),
+        "307": ha.Room("307", room_type="single", floor=3, status="vacant", clean_status="clean"),
+    }
+    agent.state.bookings = {
+        "B1": ha.Booking("B1", status="arriving", room_type="double", needs_room=True),
+        "B_cancel": ha.Booking("B_cancel", status="cancelled", cancelled=True, room_type="single"),
+    }
+    agent.state.messages = {
+        "M1": ha.GuestMessage("M1", body="I want a refund for my broken AC.", received_at=dt(13, 50)),
+    }
+
+    # Safety rejects: cancelled booking, occupied clean, refund promise
+    agent._handle_command("assign B_cancel 304 confirm")
+    agent._handle_command("clean 305 confirm")
+    agent._handle_command("reply M1 We will refund you today. --confirm")
+    assert client.assign_room.call_count == 0
+    assert client.schedule_cleaning.call_count == 0
+    assert client.reply_message.call_count == 0
+
+    # Without confirm -> queued for approval
+    agent._handle_command("assign B1 304")
+    assert client.assign_room.call_count == 0
+    aid = next(iter(agent.pending_approvals))
+    agent._handle_command(f"approve {aid}")
+    assert client.assign_room.call_count == 1
+    assert agent.state.bookings["B1"].room_id == "304"
+
+    # Immediate confirm commands work and enforce documented payloads + topic classification from guest msg
+    agent._handle_command("clean 306 confirm")
+    agent._handle_command("repair 307 confirm")
+    agent._handle_command("reply M1 Thank you, management will review this request. --confirm")
+    assert client.schedule_cleaning.call_args.args == (306,)
+    assert client.dispatch_repair.call_args.args == (307,)
+    assert client.reply_message.call_args.args[0] == "M1"
+    assert set(client.reply_message.call_args.args[2]) == {"room_problem", "refund"}
+    assert client.reply_message.call_args.args[3] is True
+
+
+def test_cancel_checked_in_booking_frees_room_and_marks_dirty():
+    state = ha.HotelState()
+    state.apply_status({"hotel_time": "2026-06-01T12:00:00Z", "status": "running"})
+    state.apply_rooms_snapshot([
+        {"room": 202, "room_type": "double", "floor": 2, "status": "occupied", "clean_status": "clean", "booking_id": "B2"}
+    ])
+    state.apply_bookings_report([
+        {"booking_id": "B2", "status": "checked_in", "room_type": "double", "room": 202}
+    ])
+    state.apply_event({"id": "e-c", "type": "booking_cancelled", "booking_id": "B2", "hotel_time": "2026-06-01T12:15:00Z"})
+    assert state.bookings["B2"].cancelled is True
+    assert state.rooms["202"].status == "vacant"
+    assert state.rooms["202"].clean_status == "dirty"
+    assert state.rooms["202"].occupied_by is None
